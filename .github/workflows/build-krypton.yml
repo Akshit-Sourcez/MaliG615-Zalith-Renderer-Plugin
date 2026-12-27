@@ -1,0 +1,106 @@
+name: Build Krypton Mali-G615 MaxFPS Plugin
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - "Krypton-MaliG615-Plugin.zip"
+      - ".github/workflows/build-krypton.yml"
+  workflow_dispatch:
+
+jobs:
+  build-krypton-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Unpack Krypton Plugin Project
+        run: unzip -o Krypton-MaliG615-Plugin.zip
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Android SDK, NDK 27 & CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.3.13750724" \
+            "cmake;3.22.1"
+
+      - name: Clone Upstream Krypton Wrapper (FCL-Team/NG-GL4ES mio/fixes)
+        run: |
+          git clone --recursive --depth 1 --branch mio/fixes \
+            https://github.com/FCL-Team/NG-GL4ES.git upstream-ng-gl4es
+
+      - name: Inject Cortex-A78 + ThinLTO Flags for arm64-v8a
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          import re
+
+          p = Path("upstream-ng-gl4es/CMakeLists.txt")
+          txt = p.read_text(encoding="utf-8")
+          inject = """
+          if(ANDROID AND CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a")
+              add_compile_options(-O3 -mcpu=cortex-a78 -flto=thin -fomit-frame-pointer -ffunction-sections -fdata-sections -DNDEBUG)
+              add_link_options(-flto=thin -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+          endif()
+          """
+          new_txt, n = re.subn(r"(project\s*\([^)]*\))", r"\1\n" + inject, txt, count=1, flags=re.IGNORECASE)
+          if n == 0:
+              new_txt = inject + "\n" + txt
+          p.write_text(new_txt, encoding="utf-8")
+          print("Patched CMakeLists.txt successfully")
+          EOF
+
+      - name: Build NG-GL4ES Release AAR
+        working-directory: upstream-ng-gl4es
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Extract arm64-v8a Native Libraries into Plugin
+        run: |
+          AAR_FILE=$(find upstream-ng-gl4es/build/outputs/aar -name "*release*.aar" | head -n 1)
+          echo "Using AAR: $AAR_FILE"
+          mkdir -p aar-unpacked Krypton-MaliG615-Plugin/app/src/main/jniLibs/arm64-v8a
+          unzip -o "$AAR_FILE" -d aar-unpacked
+          cp -v aar-unpacked/jni/arm64-v8a/*.so Krypton-MaliG615-Plugin/app/src/main/jniLibs/arm64-v8a/
+          ls -lh Krypton-MaliG615-Plugin/app/src/main/jniLibs/arm64-v8a/
+          test -f Krypton-MaliG615-Plugin/app/src/main/jniLibs/arm64-v8a/libng_gl4es.so
+
+      - name: Generate Release Signing Keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore krypton.keystore \
+            -alias kryptonmali \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass malig615pass -keypass malig615pass \
+            -dname "CN=KryptonMaliG615, OU=Android, O=Custom, L=Local, S=Local, C=IN"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.10.2
+
+      - name: Assemble Signed Krypton Plugin APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/krypton.keystore
+          KEYSTORE_PASSWORD: malig615pass
+          KEY_ALIAS: kryptonmali
+          KEY_PASSWORD: malig615pass
+        run: gradle -p Krypton-MaliG615-Plugin assembleRelease --no-daemon
+
+      - name: Upload Signed Krypton Mali-G615 Plugin APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Krypton-MaliG615-MaxFPS-Plugin-arm64
+          path: Krypton-MaliG615-Plugin/app/build/outputs/apk/release/*.apk
+          retention-days: 30
